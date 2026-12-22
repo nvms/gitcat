@@ -81,6 +81,10 @@ td {
   color: var(--muted);
 }
 
+.date {
+  white-space: nowrap;
+}
+
 pre {
   overflow-x: auto;
   margin: 0;
@@ -133,6 +137,10 @@ img {
   align-items: start;
 }
 
+.panel {
+  min-width: 0;
+}
+
 .panel h2 {
   margin-top: 0;
 }
@@ -154,6 +162,13 @@ ul.plain {
 
 .commits li {
   padding-bottom: 0.5rem;
+}
+
+.commits .summary {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .readme {

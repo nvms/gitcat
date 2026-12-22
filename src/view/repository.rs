@@ -144,7 +144,7 @@ fn commit_list(ctx: &Context, commits: &[Commit]) -> Markup {
         ul class="plain commits" {
             @for commit in commits {
                 li {
-                    a href=(ctx.commit_url(&commit.id)) { (commit.summary) }
+                    a class="summary" href=(ctx.commit_url(&commit.id)) title=(commit.summary) { (commit.summary) }
                     div class="muted" {
                         span class="mono" { (commit.short_id) }
                         " " (time::relative(commit.seconds))
@@ -204,7 +204,7 @@ fn commit_table(ctx: &Context, commits: &[Commit]) -> Markup {
                         td class="mono" { a href=(ctx.commit_url(&commit.id)) { (commit.short_id) } }
                         td { (commit.summary) }
                         td class="muted" { (commit.author) }
-                        td class="muted" { (time::relative(commit.seconds)) }
+                        td class="muted date" { (time::relative(commit.seconds)) }
                     }
                 }
             }

@@ -31,7 +31,7 @@ pub fn render(config: &Config, repos: &[RepoEntry]) -> Markup {
                                         None => span class="muted" { "-" },
                                     }
                                 }
-                                td class="muted" {
+                                td class="muted date" {
                                     @match &repo.head {
                                         Some(head) => (time::relative(head.seconds)),
                                         None => "empty",
