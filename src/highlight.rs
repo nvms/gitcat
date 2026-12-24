@@ -1,10 +1,35 @@
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use syntect::html::{ClassStyle, ClassedHTMLGenerator};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-use crate::git::MAX_RENDER_BYTES;
+/// Most source highlighted for one page. Highlighting manages only about half a
+/// megabyte a second on dense code, so anything larger is shown as plain text.
+pub const MAX_HIGHLIGHT_BYTES: usize = 256 << 10;
+
+/// Some syntaxes take time quadratic in the length of a line, so size alone does
+/// not bound the work: 250 KB of thousand-character words took 27 seconds. The
+/// clock is only checked between lines, hence the limit on those as well.
+const MAX_HIGHLIGHT_TIME: Duration = Duration::from_secs(2);
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 2 << 10;
+
+/// What may still be spent on highlighting one page. A markdown file shares one
+/// across its code blocks, so many small blocks cost no more than one large file.
+pub struct Budget {
+    bytes: usize,
+    time: Duration,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: MAX_HIGHLIGHT_BYTES,
+            time: MAX_HIGHLIGHT_TIME,
+        }
+    }
+}
 
 /// Emitting classes rather than inline styles keeps the generated HTML small
 /// and lets one stylesheet carry both the light and the dark palette.
@@ -24,18 +49,37 @@ fn syntaxes() -> &'static SyntaxSet {
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
-/// Returns highlighted HTML, or `None` when no syntax matches or the input is
-/// too large to be worth the pass. Callers fall back to plain escaped text.
-pub fn html(source: &str, hint: Hint<'_>) -> Option<String> {
-    if source.len() > MAX_RENDER_BYTES {
+/// Returns highlighted HTML, or `None` when no syntax matches or the input does
+/// not fit the budget. Callers fall back to plain escaped text.
+pub fn html(source: &str, hint: Hint<'_>, budget: &mut Budget) -> Option<String> {
+    if source.len() > budget.bytes
+        || LinesWithEndings::from(source).any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
+    {
         return None;
     }
 
     let syntaxes = syntaxes();
     let syntax = find_syntax(syntaxes, source, hint)?;
+    budget.bytes -= source.len();
+
+    let started = Instant::now();
+    let highlighted = generate(source, syntaxes, syntax, started + budget.time);
+    budget.time = budget.time.saturating_sub(started.elapsed());
+    highlighted
+}
+
+fn generate(
+    source: &str,
+    syntaxes: &SyntaxSet,
+    syntax: &SyntaxReference,
+    deadline: Instant,
+) -> Option<String> {
     let mut generator = ClassedHTMLGenerator::new_with_class_style(syntax, syntaxes, CLASS_STYLE);
 
     for line in LinesWithEndings::from(source) {
+        if Instant::now() >= deadline {
+            return None;
+        }
         // a malformed line must degrade to plain text, never abort the response
         if generator
             .parse_html_for_line_which_includes_newline(line)
@@ -116,6 +160,10 @@ fn aliased<'a>(syntaxes: &'a SyntaxSet, token: &str) -> Option<&'a SyntaxReferen
 mod tests {
     use super::*;
 
+    fn html(source: &str, hint: Hint<'_>) -> Option<String> {
+        super::html(source, hint, &mut Budget::default())
+    }
+
     #[test]
     fn highlights_by_language_token() {
         let html = html("fn main() {}\n", Hint::Token("rust")).expect("highlighted");
@@ -145,7 +193,32 @@ mod tests {
 
     #[test]
     fn declines_oversized_input() {
-        let big = "a\n".repeat(MAX_RENDER_BYTES);
+        let big = "a\n".repeat(MAX_HIGHLIGHT_BYTES);
         assert!(html(&big, Hint::Token("rust")).is_none());
+    }
+
+    #[test]
+    fn declines_very_long_lines() {
+        let long = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES + 1);
+        assert!(html(&long, Hint::Token("js")).is_none());
+    }
+
+    #[test]
+    fn a_budget_runs_out_across_calls() {
+        let source = "let a = 1;\n";
+        let call = |budget: &mut Budget| super::html(source, Hint::Token("rust"), budget);
+
+        let mut bytes = Budget {
+            bytes: source.len(),
+            ..Budget::default()
+        };
+        assert!(call(&mut bytes).is_some());
+        assert!(call(&mut bytes).is_none());
+
+        let mut time = Budget {
+            time: Duration::ZERO,
+            ..Budget::default()
+        };
+        assert!(call(&mut time).is_none());
     }
 }

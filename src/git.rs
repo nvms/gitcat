@@ -7,6 +7,17 @@ use gix::diff::blob::{Algorithm, InternedInput, UnifiedDiff, diff_with_slider_he
 /// pass over every line.
 pub const MAX_RENDER_BYTES: usize = 1 << 20;
 
+/// The most files, content bytes, and diff lines shown for one commit. The
+/// per-file limit alone is not enough: a commit touching hundreds of files that
+/// each pass it would still add up to gigabytes of markup.
+pub const MAX_DIFF_FILES: usize = 300;
+pub const MAX_DIFF_BYTES: u64 = 8 << 20;
+pub const MAX_DIFF_LINES: usize = 20_000;
+
+/// Rename detection compares contents, and holds every added and deleted file in
+/// memory to do so. Past this many bytes only exact renames are found.
+const MAX_RENAME_BYTES: u64 = 32 << 20;
+
 /// How many bytes of a blob to inspect when deciding whether it is binary. Same
 /// heuristic git uses: a NUL byte near the start means binary.
 const BINARY_SNIFF_BYTES: usize = 8000;
@@ -104,6 +115,8 @@ pub enum DiffBody {
     },
     Binary,
     TooLarge,
+    /// The commit used up its diff budget before this file was reached.
+    Omitted,
     Unreadable,
 }
 
@@ -115,9 +128,27 @@ pub struct FileDiff {
     pub body: DiffBody,
 }
 
+/// The changes in one commit, cut down to what a page can reasonably show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDiff {
+    pub files: Vec<FileDiff>,
+    /// Every file the commit changed, including those dropped from `files`.
+    pub total_files: usize,
+}
+
+impl CommitDiff {
+    /// Listed files whose lines are missing from the counts because the diff
+    /// was too large to produce.
+    pub fn skipped(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|file| matches!(file.body, DiffBody::TooLarge | DiffBody::Omitted))
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiffStats {
-    pub files: usize,
     pub added: usize,
     pub removed: usize,
 }
@@ -145,7 +176,6 @@ pub fn stats(diffs: &[FileDiff]) -> DiffStats {
     diffs.iter().fold(DiffStats::default(), |totals, file| {
         let (added, removed) = file.line_counts();
         DiffStats {
-            files: totals.files + 1,
             added: totals.added + added,
             removed: totals.removed + removed,
         }
@@ -158,13 +188,19 @@ pub struct RefInfo {
     pub target: String,
 }
 
+/// Resolves a revision to the commit it names. An annotated tag is an object of
+/// its own, so it is peeled to the commit it points at.
 pub fn resolve(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId, GitError> {
     if spec.is_empty() || spec.len() > MAX_SPEC_LEN {
         return Err(GitError::UnknownRevision);
     }
 
     repo.rev_parse_single(spec)
-        .map(|id| id.detach())
+        .map_err(|_| GitError::UnknownRevision)?
+        .object()
+        .map_err(|_| GitError::UnknownRevision)?
+        .peel_to_commit()
+        .map(|commit| commit.id)
         .map_err(|_| GitError::UnknownRevision)
 }
 
@@ -228,31 +264,33 @@ pub fn commit(repo: &gix::Repository, id: gix::ObjectId) -> Result<Commit, GitEr
     })
 }
 
-/// Walks history from `start`, returning up to `limit` commits plus the id of
-/// the next one, which the log view uses as a pagination cursor.
+/// Walks history from `start`, returning up to `limit` commits after the first
+/// `skip`, and whether there are more. Pages are offsets into one walk because
+/// a merged history has no single commit that everything older descends from.
 pub fn history(
     repo: &gix::Repository,
     start: gix::ObjectId,
+    skip: usize,
     limit: usize,
-) -> Result<(Vec<Commit>, Option<String>), GitError> {
+) -> Result<(Vec<Commit>, bool), GitError> {
     let walk = repo
         .rev_walk([start])
         .all()
         .map_err(|_| GitError::UnknownRevision)?;
 
     let mut commits = Vec::with_capacity(limit);
-    let mut next = None;
+    let mut more = false;
 
-    for info in walk.take(limit + 1) {
+    for info in walk.skip(skip).take(limit + 1) {
         let info = info.map_err(read)?;
         if commits.len() == limit {
-            next = Some(info.id.to_string());
+            more = true;
             break;
         }
         commits.push(commit(repo, info.id)?);
     }
 
-    Ok((commits, next))
+    Ok((commits, more))
 }
 
 fn tree_at<'repo>(
@@ -314,6 +352,10 @@ pub fn tree(
     });
 
     Ok(items)
+}
+
+pub fn is_directory(repo: &gix::Repository, id: gix::ObjectId, path: &str) -> bool {
+    tree_at(repo, id, path).is_ok()
 }
 
 pub fn blob(repo: &gix::Repository, id: gix::ObjectId, path: &str) -> Result<Blob, GitError> {
@@ -387,7 +429,7 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 
 /// Diffs a commit against its first parent. A root commit is diffed against the
 /// empty tree, so its every file shows up as added.
-pub fn commit_diff(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<FileDiff>, GitError> {
+pub fn commit_diff(repo: &gix::Repository, id: gix::ObjectId) -> Result<CommitDiff, GitError> {
     let commit = repo
         .find_commit(id)
         .map_err(|_| GitError::UnknownRevision)?;
@@ -398,21 +440,66 @@ pub fn commit_diff(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<File
         .and_then(|parent| repo.find_commit(parent).ok())
         .and_then(|parent| parent.tree().ok());
 
-    let changes = repo
-        .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), None)
+    let changes = tree_changes(repo, old_tree.as_ref(), &new_tree)?;
+
+    let mut changed: Vec<_> = changes
+        .into_iter()
+        .map(describe)
+        .filter(|changed| !changed.is_directory())
+        .collect();
+    changed.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let total_files = changed.len();
+    let mut budget = Budget {
+        bytes: MAX_DIFF_BYTES,
+        lines: MAX_DIFF_LINES,
+    };
+    let files = changed
+        .into_iter()
+        .take(MAX_DIFF_FILES)
+        .map(|changed| file_diff(repo, changed, &mut budget))
+        .collect::<Result<_, _>>()?;
+
+    Ok(CommitDiff { files, total_files })
+}
+
+fn tree_changes(
+    repo: &gix::Repository,
+    old: Option<&gix::Tree>,
+    new: &gix::Tree,
+) -> Result<Vec<gix::object::tree::diff::ChangeDetached>, GitError> {
+    let without_renames = gix::diff::Options::default().with_rewrites(None);
+    let plain = repo
+        .diff_tree_to_tree(old, new, without_renames)
         .map_err(read)?;
 
-    let mut diffs = Vec::with_capacity(changes.len());
-    for change in changes {
-        let changed = describe(change);
-        if changed.is_directory() {
-            continue;
-        }
-        diffs.push(file_diff(repo, changed)?);
-    }
+    let mut bytes = 0;
+    let affordable = plain
+        .into_iter()
+        .map(describe)
+        .filter(|changed| changed.status != ChangeStatus::Modified && !changed.is_directory())
+        .filter_map(|changed| changed.old.or(changed.new))
+        .filter_map(|(id, _)| repo.find_header(id).ok())
+        .all(|header| {
+            bytes += header.size();
+            bytes <= MAX_RENAME_BYTES
+        });
 
-    diffs.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(diffs)
+    // `None` is git's own configuration, which detects similar files by default
+    let options = (!affordable).then(|| {
+        gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites {
+            percentage: None,
+            ..Default::default()
+        }))
+    });
+
+    repo.diff_tree_to_tree(old, new, options).map_err(read)
+}
+
+/// What is left of the per-commit limits.
+struct Budget {
+    bytes: u64,
+    lines: usize,
 }
 
 struct ChangedPath {
@@ -495,8 +582,12 @@ fn describe(change: gix::object::tree::diff::ChangeDetached) -> ChangedPath {
     }
 }
 
-fn file_diff(repo: &gix::Repository, changed: ChangedPath) -> Result<FileDiff, GitError> {
-    let body = diff_body(repo, &changed)?;
+fn file_diff(
+    repo: &gix::Repository,
+    changed: ChangedPath,
+    budget: &mut Budget,
+) -> Result<FileDiff, GitError> {
+    let body = diff_body(repo, &changed, budget)?;
 
     Ok(FileDiff {
         path: changed.path,
@@ -506,7 +597,11 @@ fn file_diff(repo: &gix::Repository, changed: ChangedPath) -> Result<FileDiff, G
     })
 }
 
-fn diff_body(repo: &gix::Repository, changed: &ChangedPath) -> Result<DiffBody, GitError> {
+fn diff_body(
+    repo: &gix::Repository,
+    changed: &ChangedPath,
+    budget: &mut Budget,
+) -> Result<DiffBody, GitError> {
     use gix::object::tree::EntryKind::Commit;
 
     let is_submodule = |side: &Option<(gix::ObjectId, gix::object::tree::EntryKind)>| {
@@ -520,13 +615,45 @@ fn diff_body(repo: &gix::Repository, changed: &ChangedPath) -> Result<DiffBody, 
         });
     }
 
-    let old = load_text(repo, changed.old.map(|(id, _)| id));
-    let new = load_text(repo, changed.new.map(|(id, _)| id));
+    let old = changed.old.map(|(id, _)| id);
+    let new = changed.new.map(|(id, _)| id);
 
-    match (old, new) {
-        (Ok(old), Ok(new)) => Ok(DiffBody::Text(text_hunks(&old, &new)?)),
+    // sizes come from the object headers, so nothing is loaded just to be refused
+    let size = match (blob_size(repo, old), blob_size(repo, new)) {
+        (Ok(old), Ok(new)) => old + new,
+        (Err(reason), _) | (_, Err(reason)) => return Ok(reason),
+    };
+    if size > budget.bytes {
+        return Ok(DiffBody::Omitted);
+    }
+    budget.bytes -= size;
+
+    match (load_text(repo, old), load_text(repo, new)) {
+        (Ok(old), Ok(new)) => {
+            let Some(hunks) = text_hunks(&old, &new, budget.lines)? else {
+                return Ok(DiffBody::Omitted);
+            };
+            budget.lines -= hunks.iter().map(|hunk| hunk.lines.len()).sum::<usize>();
+            Ok(DiffBody::Text(hunks))
+        }
         (Err(reason), _) | (_, Err(reason)) => Ok(reason),
     }
+}
+
+fn blob_size(repo: &gix::Repository, id: Option<gix::ObjectId>) -> Result<u64, DiffBody> {
+    let Some(id) = id else {
+        return Ok(0);
+    };
+
+    let size = repo
+        .find_header(id)
+        .map_err(|_| DiffBody::Unreadable)?
+        .size();
+    if size > MAX_RENDER_BYTES as u64 {
+        return Err(DiffBody::TooLarge);
+    }
+
+    Ok(size)
 }
 
 fn load_text(repo: &gix::Repository, id: Option<gix::ObjectId>) -> Result<Vec<u8>, DiffBody> {
@@ -541,9 +668,6 @@ fn load_text(repo: &gix::Repository, id: Option<gix::ObjectId>) -> Result<Vec<u8
         .data
         .clone();
 
-    if bytes.len() > MAX_RENDER_BYTES {
-        return Err(DiffBody::TooLarge);
-    }
     if is_binary(&bytes) {
         return Err(DiffBody::Binary);
     }
@@ -551,33 +675,48 @@ fn load_text(repo: &gix::Repository, id: Option<gix::ObjectId>) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn text_hunks(old: &[u8], new: &[u8]) -> Result<Vec<Hunk>, GitError> {
+/// `None` when the diff would run past `max_lines`. A file is shown whole or not
+/// at all, so that a count next to its name is never a partial one.
+fn text_hunks(old: &[u8], new: &[u8], max_lines: usize) -> Result<Option<Vec<Hunk>>, GitError> {
     let input = InternedInput::new(old, new);
     let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
 
     UnifiedDiff::new(
         &diff,
         &input,
-        HunkCollector::default(),
+        HunkCollector {
+            hunks: Some(Vec::new()),
+            lines_left: max_lines,
+        },
         ContextSize::default(),
     )
     .consume()
     .map_err(read)
 }
 
-#[derive(Default)]
 struct HunkCollector {
-    hunks: Vec<Hunk>,
+    /// Dropped as soon as the diff turns out to be too long.
+    hunks: Option<Vec<Hunk>>,
+    lines_left: usize,
 }
 
 impl ConsumeHunk for HunkCollector {
-    type Out = Vec<Hunk>;
+    type Out = Option<Vec<Hunk>>;
 
     fn consume_hunk(
         &mut self,
         header: HunkHeader,
         lines: &[(DiffLineKind, &[u8])],
     ) -> std::io::Result<()> {
+        let Some(hunks) = self.hunks.as_mut() else {
+            return Ok(());
+        };
+        let Some(lines_left) = self.lines_left.checked_sub(lines.len()) else {
+            self.hunks = None;
+            return Ok(());
+        };
+        self.lines_left = lines_left;
+
         let mut old_no = header.before_hunk_start;
         let mut new_no = header.after_hunk_start;
         let mut collected = Vec::with_capacity(lines.len());
@@ -620,7 +759,7 @@ impl ConsumeHunk for HunkCollector {
             collected.push(line);
         }
 
-        self.hunks.push(Hunk {
+        hunks.push(Hunk {
             header: format!(
                 "@@ -{},{} +{},{} @@",
                 header.before_hunk_start,
@@ -652,7 +791,9 @@ mod tests {
 
     #[test]
     fn numbers_lines_across_a_hunk() {
-        let hunks = text_hunks(b"a\nb\nc\n", b"a\nB\nc\n").expect("diff");
+        let hunks = text_hunks(b"a\nb\nc\n", b"a\nB\nc\n", 4)
+            .expect("diff")
+            .expect("within the limit");
         let lines = &hunks[0].lines;
 
         let removed: Vec<_> = lines
@@ -674,6 +815,13 @@ mod tests {
 
     #[test]
     fn identical_content_produces_no_hunks() {
-        assert!(text_hunks(b"same\n", b"same\n").expect("diff").is_empty());
+        let hunks = text_hunks(b"same\n", b"same\n", 0).expect("diff");
+        assert_eq!(hunks, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_diff_past_the_line_limit_is_dropped_whole() {
+        let hunks = text_hunks(b"a\nb\nc\n", b"a\nB\nc\n", 3).expect("diff");
+        assert_eq!(hunks, None);
     }
 }

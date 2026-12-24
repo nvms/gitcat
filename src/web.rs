@@ -1,17 +1,65 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use maud::Markup;
+use tokio::sync::Semaphore;
 
 use crate::config::Config;
-use crate::view::repository::{Context, Summary, TreeView};
+use crate::view::repository::{Context, Older, Summary, TreeView};
 use crate::{git, repo, view};
 
 pub type AppState = Arc<Config>;
+
+/// Bounds on how many requests may read repositories and render at once. The
+/// actual number follows the CPU count; the ceiling is there because each one
+/// can hold tens of megabytes.
+const MIN_WORKERS: usize = 2;
+const MAX_WORKERS: usize = 8;
+
+#[derive(Clone)]
+struct Server {
+    config: AppState,
+    workers: Arc<Semaphore>,
+}
+
+impl Server {
+    fn new(config: AppState) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(MIN_WORKERS, |n| n.get());
+
+        Self {
+            config,
+            workers: Arc::new(Semaphore::new(cpus.clamp(MIN_WORKERS, MAX_WORKERS))),
+        }
+    }
+
+    /// Runs git and rendering work off the async runtime, which it would
+    /// otherwise stall for every other connection.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Config) -> Result<T, AppError> + Send + 'static,
+    ) -> Result<T, AppError> {
+        let config = self.config.clone();
+        let permit = self
+            .workers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        tokio::task::spawn_blocking(move || {
+            // held by the work itself, which runs on even if the client hangs up
+            let _permit = permit;
+            work(&config)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    }
+}
 
 /// Commits per page in the log view.
 const LOG_PAGE_SIZE: usize = 50;
@@ -71,163 +119,205 @@ pub fn router(config: AppState) -> Router {
         .route("/{repo}/blob/{rev}/{*path}", get(blob))
         .route("/{repo}/raw/{rev}/{*path}", get(raw))
         .fallback(not_found)
-        .with_state(config)
+        .with_state(Server::new(config))
 }
 
-async fn index(State(config): State<AppState>) -> Result<Markup, AppError> {
-    let repos = repo::discover(&config.repos)?;
-    Ok(view::index::render(&config, &repos))
+async fn index(State(server): State<Server>) -> Result<Markup, AppError> {
+    server
+        .run(move |config| {
+            let repos = repo::discover(&config.repos)?;
+            Ok(view::index::render(config, &repos))
+        })
+        .await
 }
 
 async fn summary(
-    State(config): State<AppState>,
+    State(server): State<Server>,
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<Markup, AppError> {
-    let git_repo = repo::open(&config.repos, &name)?;
-    let name = repo::validate_name(&name)?.to_owned();
-    let rev = git::default_branch(&git_repo);
+    server
+        .run(move |config| {
+            let git_repo = repo::open(&config.repos, &name)?;
+            let name = repo::validate_name(&name)?.to_owned();
+            let rev = git::default_branch(&git_repo);
 
-    let commits = match git::resolve(&git_repo, &rev) {
-        Ok(head) => git::history(&git_repo, head, SUMMARY_COMMITS)?.0,
-        Err(_) => Vec::new(),
-    };
+            let commits = match git::resolve(&git_repo, &rev) {
+                Ok(head) => git::history(&git_repo, head, 0, SUMMARY_COMMITS)?.0,
+                Err(_) => Vec::new(),
+            };
 
-    let (entries, readme) = match git::resolve(&git_repo, &rev) {
-        Ok(head) => (
-            git::tree(&git_repo, head, "").unwrap_or_default(),
-            git::readme(&git_repo, head, ""),
-        ),
-        Err(_) => (Vec::new(), None),
-    };
+            let (entries, readme) = match git::resolve(&git_repo, &rev) {
+                Ok(head) => (
+                    git::tree(&git_repo, head, "").unwrap_or_default(),
+                    git::readme(&git_repo, head, ""),
+                ),
+                Err(_) => (Vec::new(), None),
+            };
 
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    let clone_url = format!("git clone {}/{}.git", config.origin_for(host), name);
-    let branches = git::branches(&git_repo);
-    let tags = git::tags(&git_repo);
+            let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+            let clone_url = format!("git clone {}/{}.git", config.origin_for(host), name);
+            let branches = git::branches(&git_repo);
+            let tags = git::tags(&git_repo);
 
-    let ctx = Context {
-        repo: &name,
-        rev: &rev,
-    };
+            let ctx = Context {
+                repo: &name,
+                rev: &rev,
+            };
 
-    Ok(view::repository::summary(
-        &ctx,
-        &Summary {
-            clone_url: &clone_url,
-            branches: &branches,
-            tags: &tags,
-            commits: &commits,
-            entries: &entries,
-            readme: readme.as_ref(),
-        },
-    ))
+            Ok(view::repository::summary(
+                &ctx,
+                &Summary {
+                    clone_url: &clone_url,
+                    branches: &branches,
+                    tags: &tags,
+                    commits: &commits,
+                    entries: &entries,
+                    readme: readme.as_ref(),
+                },
+            ))
+        })
+        .await
 }
 
 async fn log(
-    State(config): State<AppState>,
+    State(server): State<Server>,
     Path((name, rev)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Markup, AppError> {
-    let git_repo = repo::open(&config.repos, &name)?;
-    let name = repo::validate_name(&name)?.to_owned();
-    let start = git::resolve(&git_repo, &rev)?;
-    let (commits, next) = git::history(&git_repo, start, LOG_PAGE_SIZE)?;
+    let skip = query
+        .get("skip")
+        .and_then(|skip| skip.parse().ok())
+        .unwrap_or(0);
 
-    let ctx = Context {
-        repo: &name,
-        rev: &rev,
-    };
+    server
+        .run(move |config| {
+            let git_repo = repo::open(&config.repos, &name)?;
+            let name = repo::validate_name(&name)?.to_owned();
+            let start = git::resolve(&git_repo, &rev)?;
+            let (commits, more) = git::history(&git_repo, start, skip, LOG_PAGE_SIZE)?;
+            let older = more.then(|| Older {
+                start: start.to_string(),
+                skip: skip + commits.len(),
+            });
 
-    Ok(view::repository::log(&ctx, &commits, next.as_deref()))
+            let ctx = Context {
+                repo: &name,
+                rev: &rev,
+            };
+
+            Ok(view::repository::log(&ctx, &commits, older.as_ref()))
+        })
+        .await
 }
 
 async fn commit(
-    State(config): State<AppState>,
+    State(server): State<Server>,
     Path((name, rev)): Path<(String, String)>,
 ) -> Result<Markup, AppError> {
-    let git_repo = repo::open(&config.repos, &name)?;
-    let name = repo::validate_name(&name)?.to_owned();
-    let id = git::resolve(&git_repo, &rev)?;
-    let commit = git::commit(&git_repo, id)?;
-    let diffs = git::commit_diff(&git_repo, id)?;
+    server
+        .run(move |config| {
+            let git_repo = repo::open(&config.repos, &name)?;
+            let name = repo::validate_name(&name)?.to_owned();
+            let id = git::resolve(&git_repo, &rev)?;
+            let commit = git::commit(&git_repo, id)?;
+            let diff = git::commit_diff(&git_repo, id)?;
 
-    let ctx = Context {
-        repo: &name,
-        rev: &rev,
-    };
+            let ctx = Context {
+                repo: &name,
+                rev: &rev,
+            };
 
-    Ok(view::repository::commit(&ctx, &commit, &diffs))
+            Ok(view::repository::commit(&ctx, &commit, &diff))
+        })
+        .await
 }
 
 async fn tree_root(
-    state: State<AppState>,
+    state: State<Server>,
     Path((name, rev)): Path<(String, String)>,
 ) -> Result<Markup, AppError> {
     tree(state, Path((name, rev, String::new()))).await
 }
 
 async fn tree(
-    State(config): State<AppState>,
+    State(server): State<Server>,
     Path((name, rev, path)): Path<(String, String, String)>,
 ) -> Result<Markup, AppError> {
-    let git_repo = repo::open(&config.repos, &name)?;
-    let name = repo::validate_name(&name)?.to_owned();
-    let id = git::resolve(&git_repo, &rev)?;
-    let items = git::tree(&git_repo, id, &path)?;
-    let readme = git::readme(&git_repo, id, &path);
+    server
+        .run(move |config| {
+            let git_repo = repo::open(&config.repos, &name)?;
+            let name = repo::validate_name(&name)?.to_owned();
+            let id = git::resolve(&git_repo, &rev)?;
+            let items = git::tree(&git_repo, id, &path)?;
+            let readme = git::readme(&git_repo, id, &path);
 
-    let ctx = Context {
-        repo: &name,
-        rev: &rev,
-    };
+            let ctx = Context {
+                repo: &name,
+                rev: &rev,
+            };
 
-    Ok(view::repository::tree(
-        &ctx,
-        &TreeView {
-            path: &path,
-            items: &items,
-            readme: readme.as_ref(),
-        },
-    ))
+            Ok(view::repository::tree(
+                &ctx,
+                &TreeView {
+                    path: &path,
+                    items: &items,
+                    readme: readme.as_ref(),
+                },
+            ))
+        })
+        .await
 }
 
 async fn blob(
-    State(config): State<AppState>,
+    State(server): State<Server>,
     Path((name, rev, path)): Path<(String, String, String)>,
-) -> Result<Markup, AppError> {
-    let git_repo = repo::open(&config.repos, &name)?;
-    let name = repo::validate_name(&name)?.to_owned();
-    let id = git::resolve(&git_repo, &rev)?;
-    let blob = git::blob(&git_repo, id, &path)?;
+) -> Result<Response, AppError> {
+    server
+        .run(move |config| {
+            let git_repo = repo::open(&config.repos, &name)?;
+            let name = repo::validate_name(&name)?.to_owned();
+            let id = git::resolve(&git_repo, &rev)?;
+            let ctx = Context {
+                repo: &name,
+                rev: &rev,
+            };
 
-    let ctx = Context {
-        repo: &name,
-        rev: &rev,
-    };
+            // links in markdown cannot always tell a directory from a file
+            if git::is_directory(&git_repo, id, &path) {
+                return Ok(Redirect::temporary(&ctx.at("tree", &path)).into_response());
+            }
+            let blob = git::blob(&git_repo, id, &path)?;
 
-    Ok(view::repository::blob(&ctx, &path, &blob))
+            Ok(view::repository::blob(&ctx, &path, &blob).into_response())
+        })
+        .await
 }
 
 /// Raw blobs are served as plain text with sniffing disabled. Serving them as
 /// their guessed content type would let a pushed HTML file run script under
 /// this origin.
 async fn raw(
-    State(config): State<AppState>,
+    State(server): State<Server>,
     Path((name, rev, path)): Path<(String, String, String)>,
 ) -> Result<Response, AppError> {
-    let git_repo = repo::open(&config.repos, &name)?;
-    let id = git::resolve(&git_repo, &rev)?;
-    let blob = git::blob(&git_repo, id, &path)?;
+    server
+        .run(move |config| {
+            let git_repo = repo::open(&config.repos, &name)?;
+            let id = git::resolve(&git_repo, &rev)?;
+            let blob = git::blob(&git_repo, id, &path)?;
 
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CONTENT_DISPOSITION, "inline"),
-        ],
-        blob.bytes,
-    )
-        .into_response())
+            Ok((
+                [
+                    (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CONTENT_DISPOSITION, "inline"),
+                ],
+                blob.bytes,
+            )
+                .into_response())
+        })
+        .await
 }
 
 /// The URL carries a fingerprint of the content, so this can be cached hard -

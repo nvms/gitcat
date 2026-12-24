@@ -2,8 +2,8 @@ use maud::{Markup, PreEscaped, html};
 
 use super::{encode_path, encode_segment, page};
 use crate::git::{
-    Blob, ChangeStatus, Commit, DiffBody, EntryKind, FileDiff, Hunk, LineKind, MAX_RENDER_BYTES,
-    Readme, RefInfo, TreeItem,
+    Blob, ChangeStatus, Commit, CommitDiff, DiffBody, EntryKind, FileDiff, Hunk, LineKind,
+    MAX_RENDER_BYTES, Readme, RefInfo, TreeItem,
 };
 use crate::{git, highlight, markdown, time};
 
@@ -17,7 +17,7 @@ impl Context<'_> {
         format!("/{}", encode_segment(self.repo))
     }
 
-    fn at(&self, section: &str, path: &str) -> String {
+    pub fn at(&self, section: &str, path: &str) -> String {
         let base = format!("{}/{section}/{}", self.base(), encode_segment(self.rev));
         if path.is_empty() {
             base
@@ -175,7 +175,14 @@ fn is_markdown(name: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-pub fn log(ctx: &Context, commits: &[Commit], next: Option<&str>) -> Markup {
+/// Where the next page of the log starts: an offset into the walk from `start`,
+/// a commit id, so pages stay aligned when the branch moves in between.
+pub struct Older {
+    pub start: String,
+    pub skip: usize,
+}
+
+pub fn log(ctx: &Context, commits: &[Commit], older: Option<&Older>) -> Markup {
     page(
         &ctx.title("log"),
         ctx.nav("log"),
@@ -185,8 +192,8 @@ pub fn log(ctx: &Context, commits: &[Commit], next: Option<&str>) -> Markup {
             } @else {
                 (commit_table(ctx, commits))
             }
-            @if let Some(next) = next {
-                p { a href={ (ctx.base()) "/log/" (encode_segment(next)) } { "older" } }
+            @if let Some(older) = older {
+                p { a href={ (ctx.base()) "/log/" (older.start) "?skip=" (older.skip) } { "older" } }
             }
         },
     )
@@ -212,7 +219,7 @@ fn commit_table(ctx: &Context, commits: &[Commit]) -> Markup {
     }
 }
 
-pub fn commit(ctx: &Context, commit: &Commit, diffs: &[FileDiff]) -> Markup {
+pub fn commit(ctx: &Context, commit: &Commit, diff: &CommitDiff) -> Markup {
     page(
         &ctx.title(&commit.short_id),
         ctx.nav("log"),
@@ -231,20 +238,21 @@ pub fn commit(ctx: &Context, commit: &Commit, diffs: &[FileDiff]) -> Markup {
                 }
             }
 
-            @if diffs.is_empty() {
+            @if diff.files.is_empty() {
                 p class="muted" { "No changes." }
             } @else {
-                @let totals = git::stats(diffs);
+                @let totals = git::stats(&diff.files);
                 p {
-                    (totals.files) " " (plural("file", totals.files)) " changed, "
+                    (diff.total_files) " " (plural("file", diff.total_files)) " changed, "
                     (counts(totals.added, totals.removed))
                 }
+                (truncation_notice(diff))
             }
 
-            @for file in diffs {
+            @for file in &diff.files {
                 h3 {
                     (status_label(file.status)) " "
-                    a class="mono" href=(ctx.at("blob", &file.path)) { (file.path) }
+                    (changed_path(ctx, commit, file))
                     @if let Some(old) = &file.old_path {
                         span class="muted" { " (from " (old) ")" }
                     }
@@ -255,6 +263,46 @@ pub fn commit(ctx: &Context, commit: &Commit, diffs: &[FileDiff]) -> Markup {
             }
         },
     )
+}
+
+/// Says what is missing from a commit page, so that the line counts above it are
+/// not taken for the whole commit.
+fn truncation_notice(diff: &CommitDiff) -> Markup {
+    let listed = diff.files.len();
+    let skipped = diff.skipped();
+
+    html! {
+        @if listed < diff.total_files || skipped > 0 {
+            p class="muted" {
+                "This commit is too large to show in full. "
+                @if listed < diff.total_files {
+                    "Only the first " (listed) " files are listed. "
+                }
+                @if skipped > 0 {
+                    (skipped) " " (plural("diff", skipped)) " left out. "
+                }
+                "Line counts cover only the diffs shown."
+            }
+        }
+    }
+}
+
+/// A deleted file no longer exists in this commit, so it links to the version in
+/// the first parent. A submodule has no contents here to link to.
+fn changed_path(ctx: &Context, commit: &Commit, file: &FileDiff) -> Markup {
+    let rev = match file.status {
+        ChangeStatus::Deleted => commit.parents.first().map(String::as_str),
+        _ => Some(ctx.rev),
+    };
+
+    html! {
+        @match rev {
+            Some(rev) if !matches!(file.body, DiffBody::Submodule { .. }) => {
+                a class="mono" href=(Context { rev, ..*ctx }.at("blob", &file.path)) { (file.path) }
+            }
+            _ => span class="mono" { (file.path) },
+        }
+    }
 }
 
 /// Nothing is shown when a change has no line counts, which is the case for
@@ -299,6 +347,7 @@ fn diff_body(body: &DiffBody) -> Markup {
             },
             DiffBody::Binary => p class="muted" { "Binary file, not shown." },
             DiffBody::TooLarge => p class="muted" { "File is too large to diff." },
+            DiffBody::Omitted => p class="muted" { "Diff left out because the commit is too large." },
             DiffBody::Unreadable => p class="muted" { "Contents are not available in this repository." },
         }
     }
@@ -415,19 +464,20 @@ pub fn blob(ctx: &Context, path: &str, blob: &Blob) -> Markup {
 }
 
 /// Relative links inside a markdown file resolve against the directory that
-/// file lives in, not the repository root.
+/// file lives in, and links starting with `/` against the repository root.
 fn links_relative_to(ctx: &Context, path: &str) -> markdown::Links {
-    let dir = parent_of(path);
-
     markdown::Links {
-        blob_base: ctx.at("blob", dir),
-        raw_base: ctx.at("raw", dir),
+        blob_base: ctx.at("blob", ""),
+        tree_base: ctx.at("tree", ""),
+        raw_base: ctx.at("raw", ""),
+        dir: parent_of(path).to_owned(),
     }
 }
 
 /// Highlighted when syntect recognises the file, plain escaped text otherwise.
 fn source(path: &str, text: &str) -> Markup {
-    match highlight::html(text, highlight::Hint::FileName(path)) {
+    let hint = highlight::Hint::FileName(path);
+    match highlight::html(text, hint, &mut highlight::Budget::default()) {
         Some(highlighted) => html! { pre { code { (PreEscaped(highlighted)) } } },
         None => html! { pre { code { (text) } } },
     }

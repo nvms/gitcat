@@ -82,6 +82,24 @@ pub fn validate_name(name: &str) -> Result<&str, RepoError> {
     Ok(name)
 }
 
+/// Opens the repository at `path`, provided everything about it is inside `root`.
+/// Checking `path` alone is not enough: a `.git` symlink, a `gitdir:` file, or a
+/// `commondir` file can all send a contained directory to a repository elsewhere.
+fn open_contained(root: &Path, path: &Path) -> Result<gix::Repository, RepoError> {
+    let contained = |path: &Path| path.canonicalize().is_ok_and(|path| path.starts_with(root));
+
+    if !contained(path) {
+        return Err(RepoError::NotFound);
+    }
+
+    let repo = gix::open(path).map_err(|e| RepoError::Open(Box::new(e)))?;
+    if !contained(repo.git_dir()) || !contained(repo.common_dir()) {
+        return Err(RepoError::NotFound);
+    }
+
+    Ok(repo)
+}
+
 /// Resolves a validated name to a repository inside `root`, preferring the bare
 /// `<name>.git` form over a working `<name>` checkout when both exist. `root`
 /// must already be canonical; each candidate is canonicalized and checked for
@@ -99,13 +117,14 @@ pub fn resolve_path(root: &Path, name: &str) -> Result<PathBuf, RepoError> {
 
 pub fn open(root: &Path, name: &str) -> Result<gix::Repository, RepoError> {
     let path = resolve_path(root, name)?;
-    gix::open(&path).map_err(|e| RepoError::Open(Box::new(e)))
+    open_contained(root, &path)
 }
 
 /// Scans `root` for bare repositories. Entries that fail to open are skipped
 /// rather than failing the whole listing - one broken repo should not take the
 /// index page down.
 pub fn discover(root: &Path) -> Result<Vec<RepoEntry>, RepoError> {
+    let root = &root.canonicalize()?;
     let mut entries = Vec::new();
 
     for dir_entry in std::fs::read_dir(root)? {
@@ -130,7 +149,7 @@ pub fn discover(root: &Path) -> Result<Vec<RepoEntry>, RepoError> {
             continue;
         };
 
-        match read_entry(&path, name, layout) {
+        match read_entry(root, &path, name, layout) {
             Ok(entry) => entries.push(entry),
             Err(e) => tracing::debug!(name, error = %e, "skipping unreadable repository"),
         }
@@ -150,8 +169,13 @@ pub fn discover(root: &Path) -> Result<Vec<RepoEntry>, RepoError> {
     Ok(entries)
 }
 
-fn read_entry(path: &Path, name: &str, layout: Layout) -> Result<RepoEntry, RepoError> {
-    let repo = gix::open(path).map_err(|e| RepoError::Open(Box::new(e)))?;
+fn read_entry(
+    root: &Path,
+    path: &Path,
+    name: &str,
+    layout: Layout,
+) -> Result<RepoEntry, RepoError> {
+    let repo = open_contained(root, path)?;
 
     Ok(RepoEntry {
         name: name.to_owned(),

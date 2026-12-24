@@ -8,6 +8,9 @@ fn run(cwd: &Path, args: &[&str], date: Option<&str>) -> Output {
     command
         .args(args)
         .current_dir(cwd)
+        // the developer's own config must not leak in, commit signing especially
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Test Author")
         .env("GIT_AUTHOR_EMAIL", "author@example.com")
         .env("GIT_COMMITTER_NAME", "Test Author")
@@ -42,14 +45,14 @@ pub fn capture(cwd: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
+pub fn git_at(cwd: &Path, args: &[&str], timestamp: i64) {
+    run(cwd, args, Some(&format!("{timestamp} +0000")));
+}
+
 /// Commits with a fixed author and commit date so tests can assert on ordering
 /// and relative times without depending on the wall clock.
 pub fn commit(cwd: &Path, message: &str, timestamp: i64) {
-    run(
-        cwd,
-        &["commit", "-m", message],
-        Some(&format!("{timestamp} +0000")),
-    );
+    git_at(cwd, &["commit", "-m", message], timestamp);
 }
 
 /// Builds a bare repository at `root/name.git` with a single commit.

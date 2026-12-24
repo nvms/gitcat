@@ -212,3 +212,77 @@ fn a_plain_directory_is_not_a_repository() {
         Err(repo::RepoError::NotFound)
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn repositories_that_lead_outside_the_root_are_neither_listed_nor_opened() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("repos");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&root).expect("create root");
+    std::fs::create_dir_all(&outside).expect("create outside");
+    let root = root.canonicalize().expect("canonicalize");
+
+    common::bare_repo_with_commit(&outside, "secret", "secret commit", 1_700_000_000);
+    let secret = outside.join("secret.git");
+
+    symlink(&secret, root.join("linked.git")).expect("symlink");
+
+    std::fs::create_dir(root.join("dotgit")).expect("mkdir");
+    symlink(&secret, root.join("dotgit/.git")).expect("symlink");
+
+    std::fs::create_dir(root.join("gitfile")).expect("mkdir");
+    std::fs::write(
+        root.join("gitfile/.git"),
+        format!("gitdir: {}\n", secret.display()),
+    )
+    .expect("write");
+
+    // the git dir itself is inside, but its refs and objects are not
+    common::empty_bare_repo(&root, "common");
+    std::fs::write(
+        root.join("common.git/commondir"),
+        format!("{}\n", secret.display()),
+    )
+    .expect("write");
+
+    assert!(repo::discover(&root).expect("discover").is_empty());
+    for name in ["linked", "dotgit", "gitfile", "common"] {
+        assert!(
+            matches!(repo::open(&root, name), Err(repo::RepoError::NotFound)),
+            "{name} should not open"
+        );
+    }
+}
+
+#[test]
+fn worktrees_and_submodules_inside_the_root_still_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+
+    common::bare_repo_with_commit(&root, "origin", "a commit", 1_700_000_000);
+    common::git(&root, &["clone", "origin.git", "main"]);
+    common::git(&root.join("main"), &["worktree", "add", "../linked"]);
+    common::git(
+        &root.join("main"),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            root.join("origin.git").to_str().expect("utf-8"),
+            "sub",
+        ],
+    );
+
+    let repos = repo::discover(&root).expect("discover");
+    let mut names: Vec<_> = repos.iter().map(|r| r.name.as_str()).collect();
+    names.sort_unstable();
+
+    assert_eq!(names, ["linked", "main", "origin"]);
+    assert!(repo::open(&root, "linked").is_ok());
+
+    assert!(repo::open(&root.join("main"), "sub").is_ok());
+}

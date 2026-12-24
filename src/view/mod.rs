@@ -25,7 +25,8 @@ fn fingerprint(bytes: &[u8]) -> String {
 }
 
 /// Path segments are encoded conservatively: `/` has to survive as `%2F` so a
-/// branch called `feature/x` stays one URL segment.
+/// branch called `feature/x` stays one URL segment, and `\` as `%5C` because
+/// browsers treat a bare one as `/`.
 const SEGMENT: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -37,7 +38,8 @@ const SEGMENT: &AsciiSet = &CONTROLS
     .add(b'`')
     .add(b'{')
     .add(b'}')
-    .add(b'/');
+    .add(b'/')
+    .add(b'\\');
 
 pub fn encode_segment(value: &str) -> String {
     utf8_percent_encode(value, SEGMENT).to_string()

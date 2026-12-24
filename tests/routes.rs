@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gitcat::{Config, web};
+use gitcat::{Config, git, web};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -307,7 +307,7 @@ async fn summary_renders_the_readme_and_lists_the_tree_first() {
 
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body.contains("<h1>Demo</h1>"),
+        body.contains(r#"<h1 id="demo">Demo</h1>"#),
         "readme is rendered markdown"
     );
     assert!(body.contains("<em>docs</em>"));
@@ -316,7 +316,7 @@ async fn summary_renders_the_readme_and_lists_the_tree_first() {
     let tree = body.find("code.rs").expect("tree entry");
     let commits = body.find("recent commits").expect("commits section");
     let refs = body.find(">refs<").expect("refs section");
-    let readme = body.find("<h1>Demo</h1>").expect("readme");
+    let readme = body.find(r#"<h1 id="demo">Demo</h1>"#).expect("readme");
 
     assert!(tree < commits, "files panel comes first");
     assert!(commits < refs, "commits panel comes before refs");
@@ -355,7 +355,7 @@ async fn any_markdown_blob_renders_as_markdown() {
     let (status, body) = get(root, "/demo/blob/main/docs/guide.md").await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("<h2>Guide</h2>"));
+    assert!(body.contains(r#"<h2 id="guide">Guide</h2>"#));
     assert!(
         body.contains(r#"href="/demo/blob/main/docs/other.md""#),
         "relative links resolve against the file's own directory"
@@ -503,7 +503,10 @@ async fn a_subdirectory_readme_renders_below_its_listing() {
     let (status, body) = get(root, "/demo/tree/main/benchmarks").await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("<h1>Benchmarks</h1>"), "readme is rendered");
+    assert!(
+        body.contains(r#"<h1 id="benchmarks">Benchmarks</h1>"#),
+        "readme is rendered"
+    );
     assert!(
         !body.contains("Root readme"),
         "the directory's own readme is used, not the root one"
@@ -514,7 +517,9 @@ async fn a_subdirectory_readme_renders_below_its_listing() {
     );
 
     let listing = body.find("out.txt").expect("tree entry");
-    let readme = body.find("<h1>Benchmarks</h1>").expect("readme");
+    let readme = body
+        .find(r#"<h1 id="benchmarks">Benchmarks</h1>"#)
+        .expect("readme");
     assert!(listing < readme, "the readme sits below the folder list");
 }
 
@@ -643,4 +648,235 @@ async fn a_commit_lists_changed_files_not_changed_directories() {
         !body.contains("Contents are not available"),
         "no directory should fall through as unreadable"
     );
+}
+
+/// Turns `root/work` into the bare repository the server sees as `demo`.
+fn publish(root: &Path) {
+    let work = root.join("work");
+    common::git(
+        root,
+        &["clone", "--bare", work.to_str().expect("utf-8"), "demo.git"],
+    );
+    std::fs::remove_dir_all(&work).expect("cleanup");
+}
+
+fn start_work(root: &Path) -> std::path::PathBuf {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("create work tree");
+    common::git(&work, &["init", "--initial-branch", "main", "."]);
+    work
+}
+
+#[tokio::test]
+async fn paging_through_a_merged_history_shows_every_commit_once() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let work = start_work(root);
+    let commit = |message: &str, timestamp| {
+        let args = ["commit", "--allow-empty", "-m", message];
+        common::git_at(&work, &args, timestamp);
+    };
+
+    // two branches of 40 commits each, so both are still open at commit 50
+    commit("base", 1_700_000_000);
+    common::git(&work, &["checkout", "-b", "side"]);
+    for i in 0..40 {
+        commit(&format!("side-{i}."), 1_700_000_100 + i * 10);
+    }
+    common::git(&work, &["checkout", "main"]);
+    for i in 0..40 {
+        commit(&format!("main-{i}."), 1_700_000_105 + i * 10);
+    }
+    let merge = ["merge", "--no-ff", "-m", "merge side", "side"];
+    common::git_at(&work, &merge, 1_700_001_000);
+    publish(root);
+
+    let mut pages = String::new();
+    let mut next = Some("/demo/log/main".to_owned());
+    let mut count = 0;
+    while let Some(uri) = next {
+        let (status, body) = get(root, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        next = body
+            .split_once(r#"">older</a>"#)
+            .and_then(|(before, _)| before.rsplit_once(r#"href=""#))
+            .map(|(_, href)| href.to_owned());
+        pages.push_str(&body);
+        count += 1;
+        assert!(count <= 2, "82 commits fit on two pages");
+    }
+
+    assert_eq!(count, 2);
+    for i in 0..40 {
+        for branch in ["side", "main"] {
+            let cell = format!("<td>{branch}-{i}.</td>");
+            assert_eq!(pages.matches(&cell).count(), 1, "{cell}");
+        }
+    }
+    assert_eq!(pages.matches("<td>base</td>").count(), 1);
+    assert_eq!(pages.matches("<td>merge side</td>").count(), 1);
+}
+
+#[tokio::test]
+async fn an_annotated_tag_works_as_a_revision() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let work = start_work(root);
+    std::fs::write(work.join("a.txt"), "hello\n").expect("write");
+    common::git(&work, &["add", "."]);
+    common::commit(&work, "tagged commit", 1_700_000_000);
+    common::git(&work, &["tag", "-a", "v1", "-m", "release"]);
+    common::git(&work, &["tag", "-a", "nested", "-m", "again", "v1"]);
+    common::git(&work, &["tag", "-a", "tree", "-m", "a tree", "HEAD^{tree}"]);
+    publish(root);
+
+    for tag in ["v1", "nested"] {
+        for (section, expected) in [
+            ("tree/{}", "a.txt"),
+            ("blob/{}/a.txt", "hello"),
+            ("log/{}", "tagged commit"),
+            ("commit/{}", "tagged commit"),
+        ] {
+            let uri = format!("/demo/{}", section.replace("{}", tag));
+            let (status, body) = get(root, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(body.contains(expected), "{uri}");
+        }
+    }
+
+    let (status, _) = get(root, "/demo/log/tree").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a tag without a commit");
+}
+
+#[tokio::test]
+async fn a_commit_with_too_many_files_says_what_is_missing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let work = start_work(root);
+    for i in 0..git::MAX_DIFF_FILES + 5 {
+        std::fs::write(work.join(format!("f{i:04}.txt")), format!("{i}\n")).expect("write");
+    }
+    common::git(&work, &["add", "."]);
+    common::commit(&work, "many files", 1_700_000_000);
+    publish(root);
+
+    let (status, body) = get(root, "/demo/commit/main").await;
+    let text = text_of(&body);
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.contains("305 files changed"));
+    assert!(text.contains("Only the first 300 files are listed."));
+    assert!(text.contains("Line counts cover only the diffs shown."));
+    assert!(body.contains("f0299.txt"));
+    assert!(!body.contains("f0300.txt"));
+}
+
+#[tokio::test]
+async fn a_commit_with_too_many_lines_leaves_out_whole_diffs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let work = start_work(root);
+    let long = "x\n".repeat(git::MAX_DIFF_LINES - 10);
+    std::fs::write(work.join("a.txt"), &long).expect("write");
+    std::fs::write(work.join("b.txt"), &long).expect("write");
+    std::fs::write(work.join("c.txt"), "short\n").expect("write");
+    common::git(&work, &["add", "."]);
+    common::commit(&work, "long files", 1_700_000_000);
+    publish(root);
+
+    let (_, body) = get(root, "/demo/commit/main").await;
+    let text = text_of(&body);
+
+    assert!(text.contains("3 files changed, +19991"), "a.txt and c.txt");
+    assert!(text.contains("1 diff left out."));
+    assert!(text.contains("Diff left out because the commit is too large."));
+    assert!(text.contains("+short"), "a later file that fits is shown");
+}
+
+#[tokio::test]
+async fn a_commit_with_too_many_bytes_leaves_out_whole_diffs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let work = start_work(root);
+    for i in 0..10 {
+        let line = i.to_string().repeat(git::MAX_RENDER_BYTES);
+        std::fs::write(work.join(format!("{i}.txt")), line).expect("write");
+    }
+    common::git(&work, &["add", "."]);
+    common::commit(&work, "wide files", 1_700_000_000);
+    publish(root);
+
+    let (_, body) = get(root, "/demo/commit/main").await;
+    let text = text_of(&body);
+
+    assert!(text.contains("10 files changed, +8"));
+    assert!(text.contains("2 diffs left out."));
+}
+
+#[tokio::test]
+async fn a_deleted_file_links_to_the_parent_commit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fixture = fixture(tmp.path());
+
+    let (_, body) = get(tmp.path(), "/demo/commit/main").await;
+    let link = format!("/demo/blob/{}/gone.txt", fixture.root_commit);
+
+    assert!(body.contains(&format!(r#"href="{link}""#)), "{body}");
+    assert!(body.contains(r#"href="/demo/blob/main/keep.txt""#));
+
+    let (status, blob) = get(tmp.path(), &link).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(blob.contains("delete me"));
+}
+
+#[tokio::test]
+async fn a_directory_under_blob_redirects_to_the_tree() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fixture(tmp.path());
+
+    let config = Arc::new(Config::new(tmp.path(), "test".to_owned()).expect("config"));
+    let response = web::router(config)
+        .oneshot(
+            Request::builder()
+                .uri("/demo/blob/main/src")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()["location"], "/demo/tree/main/src");
+}
+
+#[tokio::test]
+async fn renames_are_found_by_similarity_until_a_commit_gets_too_large() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let work = start_work(root);
+    let lines: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(work.join("edited.txt"), &lines).expect("write");
+    std::fs::write(work.join("exact.txt"), "same\n").expect("write");
+    common::git(&work, &["add", "."]);
+    common::commit(&work, "initial", 1_700_000_000);
+
+    common::git(&work, &["mv", "edited.txt", "edited-moved.txt"]);
+    common::git(&work, &["mv", "exact.txt", "exact-moved.txt"]);
+    std::fs::write(work.join("edited-moved.txt"), format!("{lines}more\n")).expect("write");
+    common::git(&work, &["add", "."]);
+    common::commit(&work, "small", 1_700_000_100);
+    common::git(&work, &["tag", "small"]);
+
+    std::fs::write(work.join("huge.bin"), vec![0; 33 << 20]).expect("write");
+    common::git(&work, &["add", "."]);
+    common::git(&work, &["commit", "--amend", "-m", "large"]);
+    publish(root);
+
+    let (_, small) = get(root, "/demo/commit/small").await;
+    assert!(small.contains("(from edited.txt)"));
+    assert!(small.contains("(from exact.txt)"));
+
+    let (_, large) = get(root, "/demo/commit/main").await;
+    assert!(!large.contains("(from edited.txt)"));
+    assert!(large.contains("(from exact.txt)"));
 }
